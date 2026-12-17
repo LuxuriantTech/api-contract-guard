@@ -28,11 +28,24 @@ describe("CLI packaging and local CI contract", () => {
     expect(lock.packages?.[""]?.bin).toEqual(manifest.bin);
   });
 
+  it("keeps the NFR-1 test tooling pins aligned with the package and lockfile", async () => {
+    const spec = await readFile(resolve(projectRoot, "docs/SPEC.md"), "utf8");
+    const nfr = spec.split(/\r?\n/).find(line => line.startsWith("- NFR-1:"));
+    const pkg = JSON.parse(await readFile(resolve(projectRoot, "package.json"), "utf8"));
+    const lock = JSON.parse(await readFile(resolve(projectRoot, "package-lock.json"), "utf8"));
+    for (const [name, label] of [["vitest", "Vitest"], ["@vitest/coverage-v8", "@vitest/coverage-v8"]] as const) {
+      const version = pkg.devDependencies[name];
+      expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(lock.packages["node_modules/" + name].version).toBe(version);
+      expect(nfr).toContain(label + " " + version + ",");
+    }
+  });
+
   it("keeps CI read-only in repository permissions and runs the local gates", async () => {
     const workflow = await readFile(resolve(projectRoot, ".github/workflows/ci.yml"), "utf8");
     expect(workflow).toContain("  push:");
     expect(workflow).toContain("  pull_request:");
-    expect(workflow).toContain("permissions:\n  contents: read");
+    expect(workflow).toMatch(/^permissions:\r?\n  contents: read\r?$/m);
     expect(workflow).toContain("node-version: 24.15.0");
     expect(workflow).toContain("npm ci");
     expect(workflow).toContain("npm run ci");
