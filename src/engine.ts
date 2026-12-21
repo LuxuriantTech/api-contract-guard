@@ -50,6 +50,9 @@ async function schema(value: JsonValue | undefined, context: RunContext, documen
   if (resolved.value.writeOnly !== undefined && typeof resolved.value.writeOnly !== "boolean") throw new Fail("CAPABILITY_UNSUPPORTED");
   if (resolved.value.properties !== undefined && !isRecord(resolved.value.properties)) throw new Fail("CAPABILITY_UNSUPPORTED");
   if (resolved.value.items !== undefined && !isRecord(resolved.value.items)) throw new Fail("CAPABILITY_UNSUPPORTED");
+  // Keep the validated target for directional flags without charging an extra
+  // resolution. Validation and traversal still enforce the same reference budget.
+  if (isRecord(value) && Object.hasOwn(value, "$ref")) context.resolvedSchemas.set(value, resolved.value);
   return resolved;
 }
 
@@ -71,6 +74,22 @@ function stringValues(value: JsonValue | undefined): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
 }
 
+function effectiveRequired(schema: JsonRecord, side: SchemaSide, context: RunContext): Set<string> {
+  const properties = jsonRecord(schema.properties);
+  const excluded = side === "req" ? "readOnly" : "writeOnly";
+  const required = new Set<string>();
+  for (const key of stringValues(schema.required)) {
+    const property = jsonRecord(properties?.[key]);
+    let target = property;
+    if (property && Object.hasOwn(property, "$ref")) {
+      target = jsonRecord(context.resolvedSchemas.get(property));
+      if (!target) throw new Fail("CAPABILITY_UNSUPPORTED");
+    }
+    if (target?.[excluded] !== true) required.add(key);
+  }
+  return required;
+}
+
 async function diffSchema(
   baselineValue: JsonValue | undefined, candidateValue: JsonValue | undefined, context: RunContext,
   baselineDocument: LoadedDocument, candidateDocument: LoadedDocument, location: string,
@@ -82,7 +101,7 @@ async function diffSchema(
   const oldSchema = baseline.value as JsonRecord;
   if (!candidate) {
     await validateSchemaTree(baselineValue, context, baselineDocument, location, depth);
-    if (side === "res") for (const key of stringValues(oldSchema.required)) addFinding(findings, "RESPONSE_REQUIRED_PROPERTY_REMOVED", method, path, `${location}/properties/${ptr(key)}`, `required response property removed: ${key}`);
+    if (side === "res") for (const key of effectiveRequired(oldSchema, side, context)) addFinding(findings, "RESPONSE_REQUIRED_PROPERTY_REMOVED", method, path, `${location}/properties/${ptr(key)}`, `required response property removed: ${key}`);
     return;
   }
   const newSchema = candidate.value as JsonRecord;
@@ -100,12 +119,12 @@ async function diffSchema(
       addWarning(context, "ENUM_DOMAIN_UNBOUNDED", location, oldValues ? "request enum domain removed" : "request enum domain added");
     }
   }
-  const oldRequired = new Set(stringValues(oldSchema.required));
-  const newRequired = new Set(stringValues(newSchema.required));
+  const oldRequired = effectiveRequired(oldSchema, side, context);
+  const newRequired = effectiveRequired(newSchema, side, context);
   const oldProperties = jsonRecord(oldSchema.properties) ?? Object.create(null) as JsonRecord;
   const newProperties = jsonRecord(newSchema.properties) ?? Object.create(null) as JsonRecord;
-  for (const key of newRequired) if (side === "req" && !oldRequired.has(key) && jsonRecord(newProperties[key])?.readOnly !== true) addFinding(findings, "REQUEST_REQUIRED_PROPERTY_ADDED", method, path, `${location}/properties/${ptr(key)}`, `required request property added: ${key}`);
-  for (const key of oldRequired) if (!newRequired.has(key) && side === "res" && jsonRecord(oldProperties[key])?.writeOnly !== true) addFinding(findings, "RESPONSE_REQUIRED_PROPERTY_REMOVED", method, path, `${location}/properties/${ptr(key)}`, `required response property removed: ${key}`);
+  for (const key of newRequired) if (side === "req" && !oldRequired.has(key)) addFinding(findings, "REQUEST_REQUIRED_PROPERTY_ADDED", method, path, `${location}/properties/${ptr(key)}`, `required request property added: ${key}`);
+  for (const key of oldRequired) if (!newRequired.has(key) && side === "res") addFinding(findings, "RESPONSE_REQUIRED_PROPERTY_REMOVED", method, path, `${location}/properties/${ptr(key)}`, `required response property removed: ${key}`);
   for (const key of Object.keys(oldProperties)) {
     if (Object.hasOwn(newProperties, key)) await diffSchema(oldProperties[key], newProperties[key], context, baseline.document, candidate.document, `${location}/properties/${ptr(key)}`, method, path, side, findings, depth + 1);
     else await validateSchemaTree(oldProperties[key], context, baseline.document, `${location}/properties/${ptr(key)}`, depth + 1);
