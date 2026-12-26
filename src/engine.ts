@@ -48,6 +48,7 @@ async function schema(value: JsonValue | undefined, context: RunContext, documen
   if (required !== undefined && (!Array.isArray(required) || required.some((entry) => typeof entry !== "string") || new Set(required).size !== required.length)) throw new Fail("CAPABILITY_UNSUPPORTED");
   if (resolved.value.readOnly !== undefined && typeof resolved.value.readOnly !== "boolean") throw new Fail("CAPABILITY_UNSUPPORTED");
   if (resolved.value.writeOnly !== undefined && typeof resolved.value.writeOnly !== "boolean") throw new Fail("CAPABILITY_UNSUPPORTED");
+  if (resolved.value.readOnly === true && resolved.value.writeOnly === true) throw new Fail("CAPABILITY_UNSUPPORTED");
   if (resolved.value.properties !== undefined && !isRecord(resolved.value.properties)) throw new Fail("CAPABILITY_UNSUPPORTED");
   if (resolved.value.items !== undefined && !isRecord(resolved.value.items)) throw new Fail("CAPABILITY_UNSUPPORTED");
   // Keep the validated target for directional flags without charging an extra
@@ -59,10 +60,13 @@ async function schema(value: JsonValue | undefined, context: RunContext, documen
 async function validateSchemaTree(value: JsonValue | undefined, context: RunContext, document: LoadedDocument, location: string, depth = 0): Promise<void> {
   const resolved = await schema(value, context, document, location, depth);
   if (!resolved) return;
-  const current = resolved.value as JsonRecord;
+  await validateChildren(resolved.value as JsonRecord, context, resolved.document, location, depth);
+}
+
+async function validateChildren(current: JsonRecord, context: RunContext, document: LoadedDocument, location: string, depth: number): Promise<void> {
   const properties = jsonRecord(current.properties);
-  if (properties) for (const key of Object.keys(properties)) await validateSchemaTree(properties[key], context, resolved.document, `${location}/properties/${ptr(key)}`, depth + 1);
-  if (current.items !== undefined) await validateSchemaTree(current.items, context, resolved.document, `${location}/items`, depth + 1);
+  if (properties) for (const key of Object.keys(properties)) await validateSchemaTree(properties[key], context, document, `${location}/properties/${ptr(key)}`, depth + 1);
+  if (current.items !== undefined) await validateSchemaTree(current.items, context, document, `${location}/items`, depth + 1);
 }
 
 function sameStringSet(left: JsonValue | undefined, right: JsonValue | undefined): boolean {
@@ -93,7 +97,7 @@ function effectiveRequired(schema: JsonRecord, side: SchemaSide, context: RunCon
 async function diffSchema(
   baselineValue: JsonValue | undefined, candidateValue: JsonValue | undefined, context: RunContext,
   baselineDocument: LoadedDocument, candidateDocument: LoadedDocument, location: string,
-  method: HttpMethod, path: string, side: SchemaSide, findings: Finding[], depth = 0,
+  method: HttpMethod, path: string, side: SchemaSide, findings: Finding[], depth = 0, isProperty = false,
 ): Promise<void> {
   const baseline = await schema(baselineValue, context, baselineDocument, location, depth);
   const candidate = await schema(candidateValue, context, candidateDocument, location, depth);
@@ -105,6 +109,15 @@ async function diffSchema(
     return;
   }
   const newSchema = candidate.value as JsonRecord;
+  // Excluded properties can still contain invalid schemas. Validate their
+  // descendants without reporting changes when a branch is absent on one side.
+  const excluded = side === "req" ? "readOnly" : "writeOnly";
+  if (isProperty && (oldSchema[excluded] === true || newSchema[excluded] === true)) {
+    for (const [node, document] of [[oldSchema, baseline.document], [newSchema, candidate.document]] as const) {
+      await validateChildren(node, context, document, location, depth);
+    }
+    return;
+  }
   const oldEnum = oldSchema.enum;
   const newEnum = newSchema.enum;
   if (side === "res" && ((oldEnum !== undefined || newEnum !== undefined) && !sameStringSet(oldEnum, newEnum))) throw new Fail("CAPABILITY_UNSUPPORTED");
@@ -126,7 +139,7 @@ async function diffSchema(
   for (const key of newRequired) if (side === "req" && !oldRequired.has(key)) addFinding(findings, "REQUEST_REQUIRED_PROPERTY_ADDED", method, path, `${location}/properties/${ptr(key)}`, `required request property added: ${key}`);
   for (const key of oldRequired) if (!newRequired.has(key) && side === "res") addFinding(findings, "RESPONSE_REQUIRED_PROPERTY_REMOVED", method, path, `${location}/properties/${ptr(key)}`, `required response property removed: ${key}`);
   for (const key of Object.keys(oldProperties)) {
-    if (Object.hasOwn(newProperties, key)) await diffSchema(oldProperties[key], newProperties[key], context, baseline.document, candidate.document, `${location}/properties/${ptr(key)}`, method, path, side, findings, depth + 1);
+    if (Object.hasOwn(newProperties, key)) await diffSchema(oldProperties[key], newProperties[key], context, baseline.document, candidate.document, `${location}/properties/${ptr(key)}`, method, path, side, findings, depth + 1, true);
     else await validateSchemaTree(oldProperties[key], context, baseline.document, `${location}/properties/${ptr(key)}`, depth + 1);
   }
   for (const key of Object.keys(newProperties)) if (!Object.hasOwn(oldProperties, key)) await validateSchemaTree(newProperties[key], context, candidate.document, `${location}/properties/${ptr(key)}`, depth + 1);
