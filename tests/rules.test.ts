@@ -75,3 +75,66 @@ describe("AC2-AC6 supported rule fixtures", () => {
     await expect(compare(await createCase("ancestor", baseline, candidate))).resolves.toMatchObject({ exitCode: 2, report: { findings: [{ ruleId: "REQUEST_REQUIRED_PROPERTY_ADDED", method: "post", path: "/orders", pointer: "/paths/~1orders/post/requestBody/content/application~1json/schema/properties/payload", message: "required request property added: payload" }] } });
   });
 });
+
+describe("directional access flags on referenced properties", () => {
+  for (const direction of ["request", "response"]) {
+    it(`ignores the inaccessible ${direction} field but reports a normal one`, async () => {
+      const field = direction === "request" ? { readOnly: true } : { writeOnly: true };
+      function document(required: string[]) {
+        const schema = { type: "object", required, properties: {
+          hidden: { $ref: "#/components/schemas/Hidden" }, visible: { type: "string" },
+        } };
+        const content = { "application/json": { schema } };
+        const post = direction === "request"
+          ? { requestBody: { content }, responses: { 200: { description: "ok" } } }
+          : { responses: { 200: { description: "ok", content } } };
+        return JSON.stringify({ openapi: "3.1.0", paths: { "/orders": { post } },
+          components: { schemas: { Hidden: { type: "string", ...field } } } });
+      }
+      const both = document(["visible", "hidden"]);
+      const plain = document([]);
+      const pair = direction === "request" ? [plain, both] as const : [both, plain] as const;
+      const result = await compare(await createCase(direction + "-access", ...pair));
+      expect(result.exitCode).toBe(2);
+      expect(result.report?.findings.map((item) => item.pointer.split("/").at(-1))).toEqual(["visible"]);
+    });
+  }
+});
+
+it("ignores write-only fields when the entire response schema disappears", async () => {
+  const shape = { type: "object", required: ["visible", "password", "hidden"], properties: {
+    visible: { type: "string" }, password: { type: "string", writeOnly: true },
+    hidden: { $ref: "#/components/schemas/Hidden" },
+  } };
+  const doc = (response: object) => JSON.stringify({ openapi: "3.1.0",
+    paths: { "/orders": { get: { responses: { 200: { description: "ok", ...response } } } } },
+    components: { schemas: { Hidden: { type: "string", writeOnly: true } } } });
+  const result = await compare(await createCase("missing-schema",
+    doc({ content: { "application/json": { schema: shape } } }), doc({})));
+  expect(result.exitCode).toBe(2);
+  expect(result.report?.findings.map((item) => item.pointer.split("/").at(-1))).toEqual(["visible"]);
+});
+
+describe("required property access transitions", () => {
+  for (const request of [true, false]) {
+    it(`compares effective required ${request ? "request" : "response"} fields`, async () => {
+      function doc(hidden: boolean) {
+        const flag = request ? { readOnly: hidden } : { writeOnly: hidden };
+        const schema = { type: "object", required: ["id"], properties: { id: { $ref: "#/components/schemas/Id" } } };
+        const content = { "application/json": { schema } };
+        const post = request
+          ? { requestBody: { content }, responses: { 200: { description: "ok" } } }
+          : { responses: { 200: { description: "ok", content } } };
+        return JSON.stringify({ openapi: "3.1.0", paths: { "/orders": { post } },
+          components: { schemas: { Id: { type: "string", ...flag } } } });
+      }
+      const result = await compare(await createCase("access-transition", doc(request), doc(!request)));
+      expect(result.exitCode).toBe(2);
+      expect(result.report?.findings.map((item) => item.ruleId)).toEqual([
+        request ? "REQUEST_REQUIRED_PROPERTY_ADDED" : "RESPONSE_REQUIRED_PROPERTY_REMOVED",
+      ]);
+      const reverse = await compare(await createCase("reverse-transition", doc(!request), doc(request)));
+      expect(reverse.exitCode).toBe(0);
+    });
+  }
+});

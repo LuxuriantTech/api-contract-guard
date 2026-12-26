@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
@@ -30,5 +30,22 @@ describe("runtime contract additions", () => {
     await writeFile(join(input.root, "schemas/candidate-order.yaml"), "Order:\n  $ref: './candidate-parts.yaml#/Order'\n");
     await writeFile(join(input.root, "schemas/candidate-parts.yaml"), "Order: {type: object, required: [], properties: {id: {type: string}}}\n");
     await expect(compare(input)).resolves.toMatchObject({ exitCode: 2, report: { findings: [{ ruleId: "RESPONSE_REQUIRED_PROPERTY_REMOVED" }] } });
+  });
+});
+
+describe("comparison arguments", () => {
+  it.each([
+    ["--consumer", "missing.yaml"],
+    ["--candidate", "baseline.yaml"],
+    ["--out-dir", "another-report"],
+    ["--consumers", "--root"],
+  ])("rejects ambiguous or unknown option %s before writing files", async (key, value) => {
+    const input = await createCase("cli-flags", minimal, minimal);
+    const io = { stdout: "", stderr: "" };
+    const args = ["compare", "--root", input.root, "--baseline", input.baseline,
+      "--candidate", input.candidate, "--out-dir", input.outDir, key, value];
+    expect(await runCli(args, io)).toBe(3);
+    expect(io).toEqual({ stdout: "", stderr: "ERROR CLI_USAGE\n" });
+    expect((await readdir(input.root)).sort()).toEqual(["baseline.yaml", "candidate.yaml"]);
   });
 });

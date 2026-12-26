@@ -20,13 +20,17 @@ The local CLI performs the comparison. The current hosted page performs a separa
 
 ## CLI
 
+After `npm run demo`, copy the files from `tests/fixtures/demo` to a temporary directory, then run the comparison. The CLI returns exit code `2` because the candidate removes `GET /orders`. Open `$work/report/report.html` or `$work/report/report.json` to inspect the finding.
+
 ```sh
-api-contract-guard compare \
-  --root ./fixtures \
-  --baseline ./fixtures/baseline.yaml \
-  --candidate ./fixtures/candidate.yaml \
-  --out-dir ./artifacts \
-  --consumers ./fixtures/consumers.yaml
+work=$(mktemp -d)
+cp tests/fixtures/demo/*.yaml "$work/"
+node dist/main.js compare \
+  --root "$work" \
+  --baseline shop-api-baseline.yaml \
+  --candidate shop-api-candidate.yaml \
+  --out-dir report \
+  --consumers synthetic-consumers.yaml
 ```
 
 `--consumers` is optional. Consumer identifiers in a report are local annotations, not observed users or usage data.
